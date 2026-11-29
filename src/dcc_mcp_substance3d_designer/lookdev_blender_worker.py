@@ -2,7 +2,8 @@
 
 Executed inside Blender (`blender -b --python lookdev_blender_worker.py -- ...`).
 Uses Blender's bundled numpy + bpy only (zero Pillow/third-party deps) to render up to
-7 studio shots + labeled 3x2 contact sheet + 2x2 4-HDRI calibration matrix.
+8 calibrated studio/diagnostic views + labeled contact sheet (external HUD) + 2x2 EV-locked
+4-HDRI calibration matrix + 2x2 Disp-Only/Disp+Normal/BaseColor/Roughness AOV diagnostics.
 """
 
 from __future__ import annotations
@@ -21,8 +22,17 @@ import numpy as np
 
 PRESET_MAP = {
     "fast": "top_tile,macro,hdri_cmp",
-    "audit": "matball,cylinder,cloth,macro,hdri_cmp,top_tile,silhouette",
+    "audit": "matball,cylinder,cloth,macro,hdri_cmp,top_tile,silhouette,diag_split",
 }
+
+# Measured world-space UV meters-per-unit for Substance 3D Designer official view3d shapes
+_SD_MESH_UV_SCALE = {
+    "Mat Ball.FBX": (2.4561, 2.4553),
+    "Rounded Cylinder.fbx": (0.9888, 1.0000),
+    "Cloth.fbx": (1.0174, 1.0269),
+}
+
+_HDRI_PHOTO_CACHE: dict[str, tuple[float, float, float]] = {}
 
 
 def parse_args(argv):
@@ -40,7 +50,7 @@ def parse_args(argv):
     p.add_argument("--samples", type=int, default=96)
     p.add_argument("--res", type=int, default=1024)
     p.add_argument("--view-transform", default="AgX")
-    p.add_argument("--exposure", type=float, default=0.25)
+    p.add_argument("--exposure", type=float, default=0.0)
     p.add_argument("--uv-wrap", type=float, default=3.0)
     p.add_argument("--top-tile-repeat", type=float, default=3.5)
     return p.parse_args(argv)
@@ -107,9 +117,42 @@ def configure_cycles_optix(scene, samples: int, view_transform: str, exposure: f
     return backend
 
 
+def measure_hdri_photometry(img, hdri_path: str) -> tuple[float, float, float]:
+    """Return (l_diff_horiz, peak_phi_deg, peak_elev_deg) for exact 18%-grey EV & key alignment."""
+    cached = _HDRI_PHOTO_CACHE.get(hdri_path)
+    if cached is not None:
+        return cached
+    w, hh = img.size[0], img.size[1]
+    arr = np.empty(w * hh * 4, dtype=np.float32)
+    img.pixels.foreach_get(arr)
+    rgb = np.nan_to_num(arr.reshape(hh, w, 4)[:, :, :3], nan=0.0, posinf=0.0, neginf=0.0)
+    lum = 0.2126 * rgb[:, :, 0] + 0.7152 * rgb[:, :, 1] + 0.0722 * rgb[:, :, 2]
+    elev = np.linspace(-math.pi / 2, math.pi / 2, hh, dtype=np.float32)[:, None]
+    upper_w = np.broadcast_to(np.maximum(0.0, np.sin(elev)) * np.cos(elev), (hh, w))
+    l_diff_horiz = float(np.sum(lum * upper_w) / max(1e-6, float(np.sum(upper_w))))
+
+    upper_lum = lum.copy()
+    upper_lum[: hh // 2, :] = 0.0
+    py, px = np.unravel_index(int(np.argmax(upper_lum)), upper_lum.shape)
+    peak_phi_deg = float((0.5 - (px + 0.5) / w) * 360.0)
+    peak_elev_deg = float(-90.0 + 180.0 * (py / max(1, hh - 1)))
+    result = (max(1e-5, l_diff_horiz), peak_phi_deg, peak_elev_deg)
+    _HDRI_PHOTO_CACHE[hdri_path] = result
+    return result
+
+
 def set_world_hdri(
-    scene, sd_hdri_dir: str, hdri_name: str, strength: float = 1.0, rot_z_deg: float = 0.0, bg_dim: float = 0.04
-):
+    scene,
+    sd_hdri_dir: str,
+    hdri_name: str,
+    strength: float = 1.0,
+    rot_z_deg: float = 0.0,
+    bg_dim: float = 0.04,
+    auto_ev: bool = True,
+    ev_offset: float = 0.0,
+    target_key_phi_deg: float | None = None,
+) -> float:
+    """Configure World HDRI with optional exact 18%-grey EV normalization and key azimuth alignment."""
     world = bpy.data.worlds.new("LookdevWorld")
     scene.world = world
     if not world.node_tree:
@@ -119,19 +162,29 @@ def set_world_hdri(
 
     n_tc = nt.nodes.new("ShaderNodeTexCoord")
     n_mp = nt.nodes.new("ShaderNodeMapping")
-    n_mp.inputs["Rotation"].default_value = (0.0, 0.0, math.radians(rot_z_deg))
     n_env = nt.nodes.new("ShaderNodeTexEnvironment")
 
     hdri_path = hdri_name if os.path.isabs(hdri_name) else os.path.join(sd_hdri_dir, hdri_name)
     if not os.path.exists(hdri_path):
         fallback = os.path.join(sd_hdri_dir, "panorama_map.hdr")
         hdri_path = fallback if os.path.exists(fallback) else ""
+
+    eff_strength = strength
+    eff_rot_z = rot_z_deg
     if hdri_path:
         img = bpy.data.images.load(hdri_path, check_existing=True)
         n_env.image = img
+        l_up, peak_phi, _peak_elev = measure_hdri_photometry(img, hdri_path)
+        if auto_ev:
+            eff_strength = (2.0**ev_offset) / l_up
+        if target_key_phi_deg is not None:
+            # Verified in Cycles: Mapping.Rotation.z = peak_phi - target_world_phi places peak at target_world_phi.
+            eff_rot_z = peak_phi - target_key_phi_deg
+
+    n_mp.inputs["Rotation"].default_value = (0.0, 0.0, math.radians(eff_rot_z))
 
     n_bg_lit = nt.nodes.new("ShaderNodeBackground")
-    n_bg_lit.inputs["Strength"].default_value = strength
+    n_bg_lit.inputs["Strength"].default_value = eff_strength
     n_bg_cam = nt.nodes.new("ShaderNodeBackground")
     n_bg_cam.inputs["Color"].default_value = (bg_dim, bg_dim, bg_dim, 1.0)
     n_bg_cam.inputs["Strength"].default_value = 1.0
@@ -150,6 +203,7 @@ def set_world_hdri(
     nt.links.new(n_bg_lit.outputs["Background"], n_mix.inputs[1])
     nt.links.new(n_bg_cam.outputs["Background"], n_mix.inputs[2])
     nt.links.new(n_mix.outputs["Shader"], n_out.inputs["Surface"])
+    return eff_strength
 
 
 def load_tex(nt, filepath: str, colorspace: str, mapping_out, loc):
@@ -244,12 +298,13 @@ def build_pbr_material(
             nt.links.new(nm_opt.outputs["Color"], n_bsdf.inputs[socket_name])
 
     p_nm = find_map(maps_dir, ["normal", "normal_dx", "normal_gl"])
-    if p_nm:
+    eff_normal = normal_blend if use_displacement else 1.0
+    if p_nm and eff_normal > 1e-4:
         n_nm = load_tex(nt, p_nm, "Non-Color", uv_out, (-480, -700))
         n_nmap = nt.nodes.new("ShaderNodeNormalMap")
         n_nmap.location = (20, -700)
         n_nmap.space = "TANGENT"
-        n_nmap.inputs["Strength"].default_value = normal_blend if use_displacement else 1.0
+        n_nmap.inputs["Strength"].default_value = eff_normal
         if normal_format == "dx":
             n_sep = nt.nodes.new("ShaderNodeSeparateColor")
             n_sep.location = (-260, -700)
@@ -283,6 +338,38 @@ def build_pbr_material(
     return mat
 
 
+def build_unlit_aov_material(name: str, maps_dir: str, channel: str, uv_scale=(1.0, 1.0)):
+    """Unlit Emission shader for direct BaseColor or Roughness inspection without lighting bias."""
+    mat = bpy.data.materials.new(name)
+    if not mat.node_tree:
+        mat.use_nodes = True
+    nt = mat.node_tree
+    nt.nodes.clear()
+
+    n_out = nt.nodes.new("ShaderNodeOutputMaterial")
+    n_em = nt.nodes.new("ShaderNodeEmission")
+    n_em.inputs["Strength"].default_value = 1.0
+    nt.links.new(n_em.outputs["Emission"], n_out.inputs["Surface"])
+
+    n_tc = nt.nodes.new("ShaderNodeTexCoord")
+    n_mp = nt.nodes.new("ShaderNodeMapping")
+    n_mp.inputs["Scale"].default_value = (uv_scale[0], uv_scale[1], 1.0)
+    nt.links.new(n_tc.outputs["UV"], n_mp.inputs["Vector"])
+
+    if channel == "basecolor":
+        fp = find_map(maps_dir, ["basecolor", "base_color", "albedo", "diffuse"])
+        cs = "sRGB"
+    else:
+        fp = find_map(maps_dir, ["roughness"])
+        cs = "Non-Color"
+    if fp:
+        n_tx = load_tex(nt, fp, cs, n_mp.outputs["Vector"], (-300, 0))
+        nt.links.new(n_tx.outputs["Color"], n_em.inputs["Color"])
+    else:
+        n_em.inputs["Color"].default_value = (0.5, 0.0, 0.5, 1.0)
+    return mat
+
+
 def add_adaptive_subsurf(obj, pixel_size: float = 0.85, base_levels: int = 1):
     for p in obj.data.polygons:
         p.use_smooth = True
@@ -302,12 +389,42 @@ def add_studio_floor(z_min: float = 0.0):
     return fl
 
 
-def add_lookdev_ref_balls(grey_loc=(-0.74, -0.26, 0.085), chrome_loc=(-0.47, -0.42, 0.085), radius: float = 0.085):
+def add_negative_fill_flag(
+    name: str,
+    location: tuple[float, float, float],
+    target: tuple[float, float, float],
+    size: tuple[float, float] = (1.8, 1.4),
+):
+    """Off-camera matte black studio flag (camera-invisible) for controlled dark-edge contrast."""
+    bpy.ops.mesh.primitive_plane_add(size=1.0, location=location)
+    flag = bpy.context.active_object
+    flag.name = name
+    flag.scale = (size[0], size[1], 1.0)
+    direction = mathutils.Vector(target) - flag.location
+    flag.rotation_euler = direction.to_track_quat("Z", "Y").to_euler()
+    flag.visible_camera = False
+    mat = bpy.data.materials.new(name + "_Mat")
+    if not mat.node_tree:
+        mat.use_nodes = True
+    bsdf = mat.node_tree.nodes.get("Principled BSDF")
+    bsdf.inputs["Base Color"].default_value = (0.008, 0.008, 0.008, 1.0)
+    bsdf.inputs["Roughness"].default_value = 0.96
+    bsdf.inputs["Specular IOR Level"].default_value = 0.02
+    flag.data.materials.append(mat)
+    return flag
+
+
+def add_lookdev_ref_balls(
+    grey_loc=(-0.66, -0.34, 0.105),
+    chrome_loc=(-0.40, -0.49, 0.105),
+    radius: float = 0.105,
+    include_grayscale_ramp: bool = False,
+):
     specs = [
-        ("Ref_Grey18", grey_loc, (0.18, 0.18, 0.18, 1.0), 0.0, 0.52),
-        ("Ref_Chrome", chrome_loc, (0.94, 0.94, 0.94, 1.0), 1.0, 0.015),
+        ("Ref_Grey18", grey_loc, (0.18, 0.18, 0.18, 1.0), 0.0, 0.65, 0.15),
+        ("Ref_Chrome", chrome_loc, (0.94, 0.94, 0.94, 1.0), 1.0, 0.012, 0.50),
     ]
-    for name, loc, col, met, rgh in specs:
+    for name, loc, col, met, rgh, spec in specs:
         bpy.ops.mesh.primitive_uv_sphere_add(segments=48, ring_count=24, radius=radius, location=loc)
         sp = bpy.context.active_object
         sp.name = name
@@ -320,7 +437,31 @@ def add_lookdev_ref_balls(grey_loc=(-0.74, -0.26, 0.085), chrome_loc=(-0.47, -0.
         bsdf.inputs["Base Color"].default_value = col
         bsdf.inputs["Metallic"].default_value = met
         bsdf.inputs["Roughness"].default_value = rgh
+        if "Specular IOR Level" in bsdf.inputs:
+            bsdf.inputs["Specular IOR Level"].default_value = spec
         sp.data.materials.append(mat)
+
+    if include_grayscale_ramp:
+        # 6-patch neutral Macbeth grayscale reference strip (linear 3.1% .. 90%) fully framed in front-left
+        patches = (0.031, 0.090, 0.180, 0.362, 0.591, 0.900)
+        base_x, base_y, base_z = grey_loc[0] - 0.02, grey_loc[1] - 0.34, 0.032
+        for idx, val in enumerate(patches):
+            px = base_x + idx * 0.062
+            py = base_y - idx * 0.026
+            bpy.ops.mesh.primitive_cube_add(size=1.0, location=(px, py, base_z))
+            chip = bpy.context.active_object
+            chip.name = f"Ref_GrayPatch_{idx}"
+            chip.scale = (0.054, 0.012, 0.054)
+            chip.rotation_euler = (math.radians(-22.0), 0.0, math.radians(-23.0))
+            mat = bpy.data.materials.new(chip.name + "_Mat")
+            if not mat.node_tree:
+                mat.use_nodes = True
+            bsdf = mat.node_tree.nodes.get("Principled BSDF")
+            bsdf.inputs["Base Color"].default_value = (val, val, val, 1.0)
+            bsdf.inputs["Roughness"].default_value = 0.85
+            if "Specular IOR Level" in bsdf.inputs:
+                bsdf.inputs["Specular IOR Level"].default_value = 0.05
+            chip.data.materials.append(mat)
 
 
 def add_directional_light(scene, name, ltype, location, target, energy, size_or_angle, color=(1.0, 0.99, 0.97)):
@@ -341,16 +482,33 @@ def add_directional_light(scene, name, ltype, location, target, energy, size_or_
     return lo
 
 
-def setup_camera(scene, location, target, lens: float = 65.0, res_x: int = 1024, res_y: int = 1024):
+def setup_camera(
+    scene,
+    location,
+    target,
+    lens: float = 65.0,
+    res_x: int = 1024,
+    res_y: int = 1024,
+    ortho_scale: float | None = None,
+):
     cam_data = bpy.data.cameras.new("LookdevCam")
-    cam_data.lens = lens
+    if ortho_scale is not None:
+        cam_data.type = "ORTHO"
+        cam_data.ortho_scale = ortho_scale
+    else:
+        cam_data.type = "PERSP"
+        cam_data.lens = lens
     cam_data.clip_start = 0.005
     cam_data.clip_end = 100.0
     cam_obj = bpy.data.objects.new("LookdevCam", cam_data)
     scene.collection.objects.link(cam_obj)
     cam_obj.location = mathutils.Vector(location)
     direction = mathutils.Vector(target) - cam_obj.location
-    cam_obj.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
+    if abs(direction.x) < 1e-6 and abs(direction.y) < 1e-6:
+        # Exact top-down nadir view: avoid gimbal ambiguity with track_quat
+        cam_obj.rotation_euler = (0.0, 0.0, 0.0)
+    else:
+        cam_obj.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
     scene.camera = cam_obj
     scene.render.resolution_x = res_x
     scene.render.resolution_y = res_y
@@ -379,7 +537,6 @@ def import_sd_shape(sd_shapes_dir: str, fbx_name: str):
     if os.path.exists(fp):
         bpy.ops.import_scene.fbx(filepath=fp)
         return [o for o in bpy.context.scene.objects if o.type == "MESH"]
-    # Fallback procedural UV sphere if official SD shapes dir is unavailable
     bpy.ops.mesh.primitive_uv_sphere_add(segments=64, ring_count=32, radius=0.48, location=(0.0, 0.0, 0.48))
     return [bpy.context.active_object]
 
@@ -395,32 +552,92 @@ def render_shot(scene, out_path: str):
 
 
 # =============================================================================
-# ZERO-DEPENDENCY PNG GRID COMPOSER (uses Blender bpy.data.images + numpy)
+# ZERO-DEPENDENCY 5x7 BITMAP HUD FONT & EXTERNAL-CAPTION PNG COMPOSER
 # =============================================================================
+_FONT_5X7: dict[str, tuple[str, ...]] = {
+    "A": ("01110", "10001", "10001", "11111", "10001", "10001", "10001"),
+    "B": ("11110", "10001", "10001", "11110", "10001", "10001", "11110"),
+    "C": ("01110", "10001", "10000", "10000", "10000", "10001", "01110"),
+    "D": ("11100", "10010", "10001", "10001", "10001", "10010", "11100"),
+    "E": ("11111", "10000", "10000", "11110", "10000", "10000", "11111"),
+    "F": ("11111", "10000", "10000", "11110", "10000", "10000", "10000"),
+    "G": ("01110", "10001", "10000", "10111", "10001", "10001", "01110"),
+    "H": ("10001", "10001", "10001", "11111", "10001", "10001", "10001"),
+    "I": ("01110", "00100", "00100", "00100", "00100", "00100", "01110"),
+    "J": ("00111", "00010", "00010", "00010", "00010", "10010", "01100"),
+    "K": ("10001", "10010", "10100", "11000", "10100", "10010", "10001"),
+    "L": ("10000", "10000", "10000", "10000", "10000", "10000", "11111"),
+    "M": ("10001", "11011", "10101", "10101", "10001", "10001", "10001"),
+    "N": ("10001", "11001", "10101", "10011", "10001", "10001", "10001"),
+    "O": ("01110", "10001", "10001", "10001", "10001", "10001", "01110"),
+    "P": ("11110", "10001", "10001", "11110", "10000", "10000", "10000"),
+    "Q": ("01110", "10001", "10001", "10001", "10101", "10010", "01101"),
+    "R": ("11110", "10001", "10001", "11110", "10100", "10010", "10001"),
+    "S": ("01111", "10000", "10000", "01110", "00001", "00001", "11110"),
+    "T": ("11111", "00100", "00100", "00100", "00100", "00100", "00100"),
+    "U": ("10001", "10001", "10001", "10001", "10001", "10001", "01110"),
+    "V": ("10001", "10001", "10001", "10001", "10001", "01010", "00100"),
+    "W": ("10001", "10001", "10001", "10101", "10101", "11011", "10001"),
+    "X": ("10001", "10001", "01010", "00100", "01010", "10001", "10001"),
+    "Y": ("10001", "10001", "01010", "00100", "00100", "00100", "00100"),
+    "Z": ("11111", "00001", "00010", "00100", "01000", "10000", "11111"),
+    "0": ("01110", "10001", "10011", "10101", "11001", "10001", "01110"),
+    "1": ("00100", "01100", "00100", "00100", "00100", "00100", "01110"),
+    "2": ("01110", "10001", "00001", "00010", "00100", "01000", "11111"),
+    "3": ("11110", "00001", "00001", "01110", "00001", "00001", "11110"),
+    "4": ("00010", "00110", "01010", "10010", "11111", "00010", "00010"),
+    "5": ("11111", "10000", "11110", "00001", "00001", "10001", "01110"),
+    "6": ("01110", "10000", "11110", "10001", "10001", "10001", "01110"),
+    "7": ("11111", "00001", "00010", "00100", "01000", "01000", "01000"),
+    "8": ("01110", "10001", "10001", "01110", "10001", "10001", "01110"),
+    "9": ("01110", "10001", "10001", "01111", "00001", "00001", "01110"),
+    ":": ("00000", "00100", "00100", "00000", "00100", "00100", "00000"),
+    ".": ("00000", "00000", "00000", "00000", "00000", "01100", "01100"),
+    "-": ("00000", "00000", "00000", "11111", "00000", "00000", "00000"),
+    "+": ("00000", "00100", "00100", "11111", "00100", "00100", "00000"),
+    "=": ("00000", "00000", "11111", "00000", "11111", "00000", "00000"),
+    "/": ("00001", "00010", "00010", "00100", "01000", "01000", "10000"),
+    "|": ("00100", "00100", "00100", "00100", "00100", "00100", "00100"),
+    "%": ("11001", "11010", "00010", "00100", "01000", "01011", "10011"),
+    "(": ("00010", "00100", "01000", "01000", "01000", "00100", "00010"),
+    ")": ("01000", "00100", "00010", "00010", "00010", "00100", "01000"),
+    "[": ("01110", "01000", "01000", "01000", "01000", "01000", "01110"),
+    "]": ("01110", "00010", "00010", "00010", "00010", "00010", "01110"),
+    "&": ("01100", "10010", "10100", "01000", "10101", "10010", "01101"),
+    " ": ("00000", "00000", "00000", "00000", "00000", "00000", "00000"),
+}
+
+
+def _draw_text(canvas: np.ndarray, text: str, x: int, y: int, scale: int = 2, color=(232, 236, 240)) -> None:
+    ch, cw = canvas.shape[:2]
+    cx = x
+    for char in text.upper():
+        glyph = _FONT_5X7.get(char, _FONT_5X7[" "])
+        for row_i, row in enumerate(glyph):
+            py0 = y + row_i * scale
+            if py0 >= ch or py0 + scale <= 0:
+                continue
+            for col_i, bit in enumerate(row):
+                if bit == "1":
+                    px0 = cx + col_i * scale
+                    if 0 <= px0 and px0 + scale <= cw:
+                        canvas[max(0, py0) : min(ch, py0 + scale), px0 : px0 + scale] = color
+        cx += 6 * scale
+
+
 def _load_rgb_u8(path: str) -> np.ndarray:
     img = bpy.data.images.load(path, check_existing=False)
     try:
         w, h = img.size[0], img.size[1]
         arr = np.empty(w * h * 4, dtype=np.float32)
         img.pixels.foreach_get(arr)
-        rgb = arr.reshape(h, w, 4)[::-1, :, :3]  # Flip Blender bottom-up to top-down
+        rgb = arr.reshape(h, w, 4)[::-1, :, :3]
         return np.clip(np.round(rgb * 255.0), 0, 255).astype(np.uint8)
     finally:
         bpy.data.images.remove(img)
 
 
-def _resize_crop_rgb(arr: np.ndarray, tw: int, th: int) -> np.ndarray:
-    ih, iw = arr.shape[:2]
-    target_ar = tw / th
-    cur_ar = iw / ih
-    if cur_ar > target_ar:
-        nw = max(1, int(round(ih * target_ar)))
-        x0 = (iw - nw) // 2
-        arr = arr[:, x0 : x0 + nw]
-    else:
-        nh = max(1, int(round(iw / target_ar)))
-        y0 = (ih - nh) // 2
-        arr = arr[y0 : y0 + nh, :]
+def _resize_rgb(arr: np.ndarray, tw: int, th: int) -> np.ndarray:
     sh, sw = arr.shape[:2]
     if (sw, sh) == (tw, th):
         return arr.copy()
@@ -438,6 +655,20 @@ def _resize_crop_rgb(arr: np.ndarray, tw: int, th: int) -> np.ndarray:
     return np.clip(np.round(out), 0, 255).astype(np.uint8)
 
 
+def _fit_letterbox_rgb(arr: np.ndarray, tw: int, th: int, bg=(18, 18, 22)) -> np.ndarray:
+    """Aspect-preserving fit (no destructive cropping on wide silhouette/macro shots)."""
+    ih, iw = arr.shape[:2]
+    scale = min(tw / max(1, iw), th / max(1, ih))
+    nw = max(1, int(round(iw * scale)))
+    nh = max(1, int(round(ih * scale)))
+    resized = _resize_rgb(arr, nw, nh)
+    out = np.full((th, tw, 3), bg, dtype=np.uint8)
+    y0 = (th - nh) // 2
+    x0 = (tw - nw) // 2
+    out[y0 : y0 + nh, x0 : x0 + nw] = resized
+    return out
+
+
 def _write_png_rgb(path: str, rgb: np.ndarray) -> None:
     h, w = rgb.shape[:2]
     raw = b"".join(b"\x00" + rgb[y].tobytes() for y in range(h))
@@ -451,52 +682,106 @@ def _write_png_rgb(path: str, rgb: np.ndarray) -> None:
         handle.write(png)
 
 
-def compose_grids(out_dir: str) -> None:
-    # 1. Compose 2x2 multi-HDRI calibration matrix
-    hdri_files = [
-        os.path.join(out_dir, "_hdri_tomoco.png"),
-        os.path.join(out_dir, "_hdri_daylight.png"),
-        os.path.join(out_dir, "_hdri_hardsun.png"),
-        os.path.join(out_dir, "_hdri_darkrim.png"),
-    ]
-    if all(os.path.exists(p) for p in hdri_files):
-        tiles = [_load_rgb_u8(p) for p in hdri_files]
-        th, tw = tiles[0].shape[:2]
-        grid = np.full((th * 2, tw * 2, 3), 16, dtype=np.uint8)
-        grid[0:th, 0:tw] = tiles[0]
-        grid[0:th, tw : tw * 2] = tiles[1]
-        grid[th : th * 2, 0:tw] = tiles[2]
-        grid[th : th * 2, tw : tw * 2] = tiles[3]
-        # Crisp 2px neutral divider lines
-        grid[th - 1 : th + 1, :] = 32
-        grid[:, tw - 1 : tw + 1] = 32
-        _write_png_rgb(os.path.join(out_dir, "05_grazing_hdri_compare.png"), grid)
-        for p in hdri_files:
-            os.remove(p)
-        print("[Lookdev] Saved 2x2 multi-HDRI matrix: 05_grazing_hdri_compare.png")
+def _compose_2x2_labeled(
+    out_path: str,
+    tile_specs: list[tuple[str, str]],
+    header_text: str,
+) -> bool:
+    if not all(os.path.exists(fp) for fp, _ in tile_specs):
+        return False
+    tiles = [_load_rgb_u8(fp) for fp, _ in tile_specs]
+    th, tw = tiles[0].shape[:2]
+    hdr_h = 38
+    cap_h = 26
+    pad = 4
+    cell_h = th + cap_h
+    total_w = tw * 2 + pad
+    total_h = hdr_h + cell_h * 2 + pad
+    grid = np.full((total_h, total_w, 3), 18, dtype=np.uint8)
+    grid[0:hdr_h, :] = (24, 26, 32)
+    _draw_text(grid, header_text, 12, 12, scale=2, color=(235, 210, 155))
+    for idx, (tile, (_fp, label)) in enumerate(zip(tiles, tile_specs)):
+        r, c = divmod(idx, 2)
+        y0 = hdr_h + r * (cell_h + pad)
+        x0 = c * (tw + pad)
+        grid[y0 : y0 + th, x0 : x0 + tw] = tile
+        grid[y0 + th : y0 + cell_h, x0 : x0 + tw] = (24, 26, 32)
+        _draw_text(grid, label, x0 + 10, y0 + th + 6, scale=2, color=(224, 228, 236))
+    _write_png_rgb(out_path, grid)
+    for fp, _ in tile_specs:
+        os.remove(fp)
+    return True
 
-    # 2. Compose 3x2 (or 2x2) studio contact sheet
-    sheet_candidates = [
-        "01_sd_matball_tomoco.png",
-        "02_sd_cylinder_camera_wrap.png",
-        "03_sd_cloth_drape.png",
-        "06_topdown_4x4_tiling.png",
-        "04_macro_logo_true_disp.png",
-        "07_silhouette_8deg_disp.png",
+
+def compose_grids(out_dir: str, args, backend_label: str) -> None:
+    hud = (
+        f"CYCLES {backend_label} | {args.view_transform} EV{args.exposure:+.2f} | "
+        f"DISP {args.disp_scale * 1000.0:.1f}MM/TILE | NORM {args.normal_blend:.2f} ({args.normal_format}) | "
+        f"SPP {args.samples} | 18% GREY EV-LOCKED"
+    )
+
+    # 1. Compose 2x2 EV-locked multi-HDRI calibration matrix with external captions
+    hdri_specs = [
+        (os.path.join(out_dir, "_hdri_tomoco.png"), "TL: TOMOCO STUDIO [18% EV0]"),
+        (os.path.join(out_dir, "_hdri_daylight.png"), "TR: ATELIER DAYLIGHT [18% EV0]"),
+        (os.path.join(out_dir, "_hdri_hardsun.png"), "BL: HARD SUN PATIO [18% EV0]"),
+        (os.path.join(out_dir, "_hdri_darkrim.png"), "BR: BLACK RIM STUDIO [18% EV0]"),
     ]
-    avail = [os.path.join(out_dir, fn) for fn in sheet_candidates if os.path.exists(os.path.join(out_dir, fn))]
+    if _compose_2x2_labeled(
+        os.path.join(out_dir, "05_grazing_hdri_compare.png"),
+        hdri_specs,
+        f"4-HDRI GRAZING CALIBRATION | {args.view_transform} EV{args.exposure:+.2f} | ALL LOCKED TO 18% GREY",
+    ):
+        print("[Lookdev] Saved EV-locked 2x2 multi-HDRI matrix: 05_grazing_hdri_compare.png")
+
+    # 2. Compose 2x2 AOV & Disp-vs-Normal diagnostic matrix with external captions
+    diag_specs = [
+        (os.path.join(out_dir, "_diag_disp_only.png"), "TL: DISP ONLY (NORMAL=0.00)"),
+        (os.path.join(out_dir, "_diag_disp_normal.png"), f"TR: DISP + NORMAL ({args.normal_blend:.2f})"),
+        (os.path.join(out_dir, "_diag_basecolor.png"), "BL: UNLIT BASECOLOR (SRGB)"),
+        (os.path.join(out_dir, "_diag_roughness.png"), "BR: UNLIT ROUGHNESS (LINEAR)"),
+    ]
+    if _compose_2x2_labeled(
+        os.path.join(out_dir, "08_diag_disp_vs_normal_aov.png"),
+        diag_specs,
+        f"PBR AOV & DOUBLE-DIPPING AUDIT | DISP {args.disp_scale * 1000.0:.1f}MM/TILE | NORM {args.normal_blend:.2f}",
+    ):
+        print("[Lookdev] Saved 2x2 AOV diagnostic strip: 08_diag_disp_vs_normal_aov.png")
+
+    # 3. Compose studio contact sheet with external HUD header + external captions (zero overlap, aspect-preserving)
+    sheet_candidates = [
+        ("01_sd_matball_tomoco.png", "01 MATBALL + 18% GREY/MACBETH [TOMOCO EV0]"),
+        ("02_sd_cylinder_camera_wrap.png", "02 CYLINDER 1:1 UV + NEG-FILL [STUDIO03 EV0]"),
+        ("03_sd_cloth_drape.png", "03 CLOTH DRAPE [UMBRELLA SOFT EV-0.15]"),
+        ("06_topdown_4x4_tiling.png", f"06 TOPDOWN ORTHO {args.top_tile_repeat:.1f}X [RAKING SUN]"),
+        ("04_macro_logo_true_disp.png", "04 MACRO 35DEG TRUE-DISP [STUDIO03 EV0]"),
+        ("07_silhouette_8deg_disp.png", "07 SILHOUETTE 8DEG BACKLIT [EV-1.5 RIM]"),
+    ]
+    avail = [
+        (os.path.join(out_dir, fn), cap) for fn, cap in sheet_candidates if os.path.exists(os.path.join(out_dir, fn))
+    ]
     if len(avail) >= 2:
         cols = 3 if len(avail) >= 5 else 2
         rows = (len(avail) + cols - 1) // cols
         tw, th = 720, 540
-        sheet = np.full((rows * th, cols * tw, 3), 18, dtype=np.uint8)
-        for idx, fp in enumerate(avail):
-            tile = _resize_crop_rgb(_load_rgb_u8(fp), tw, th)
-            cx = (idx % cols) * tw
-            cy = (idx // cols) * th
+        hdr_h = 44
+        cap_h = 28
+        pad = 6
+        cell_h = th + cap_h
+        total_w = cols * tw + (cols - 1) * pad
+        total_h = hdr_h + rows * cell_h + (rows - 1) * pad
+        sheet = np.full((total_h, total_w, 3), 16, dtype=np.uint8)
+        sheet[0:hdr_h, :] = (24, 26, 32)
+        _draw_text(sheet, hud, 14, 15, scale=2, color=(235, 210, 155))
+        for idx, (fp, cap) in enumerate(avail):
+            tile = _fit_letterbox_rgb(_load_rgb_u8(fp), tw, th, bg=(14, 15, 18))
+            cx = (idx % cols) * (tw + pad)
+            cy = hdr_h + (idx // cols) * (cell_h + pad)
             sheet[cy : cy + th, cx : cx + tw] = tile
+            sheet[cy + th : cy + cell_h, cx : cx + tw] = (24, 26, 32)
+            _draw_text(sheet, cap, cx + 10, cy + th + 7, scale=2, color=(224, 228, 236))
         _write_png_rgb(os.path.join(out_dir, "lookdev_contact_sheet.png"), sheet)
-        print(f"[Lookdev] Saved {cols}x{rows} contact sheet: lookdev_contact_sheet.png")
+        print(f"[Lookdev] Saved {cols}x{rows} HUD contact sheet: lookdev_contact_sheet.png")
 
 
 def run_lookdev(args):
@@ -509,18 +794,41 @@ def run_lookdev(args):
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
-    configure_cycles_optix(scene, args.samples, args.view_transform, args.exposure)
+    backend_full = configure_cycles_optix(scene, args.samples, args.view_transform, args.exposure)
+    backend_short = backend_full.split(":")[0]
 
     if "matball" in want:
         clear_scene_keep_images(scene)
-        set_world_hdri(scene, sd_hdri_dir, "tomoco_studio.exr", strength=1.55, rot_z_deg=115.0, bg_dim=0.045)
+        scene.view_settings.exposure = args.exposure
+        # Front-3/4 key (-78 deg) + soft key bias so Mat Ball front disc is cleanly legible alongside right rim
+        set_world_hdri(
+            scene,
+            sd_hdri_dir,
+            "tomoco_studio.exr",
+            bg_dim=0.045,
+            auto_ev=True,
+            ev_offset=0.0,
+            target_key_phi_deg=-78.0,
+        )
+        add_directional_light(
+            scene,
+            "MatBall_SoftFrontKey",
+            "AREA",
+            location=(1.35, -1.75, 1.45),
+            target=(0.0, 0.0, 0.48),
+            energy=14.0,
+            size_or_angle=(1.4, 1.4),
+        )
         meshes = import_sd_shape(sd_shapes_dir, "Mat Ball.FBX")
-        uv_t = args.uv_wrap * 0.85
+        # Mat Ball has 2.456 m/UV (vs 1.0 m/UV on Cylinder/Cloth) -> scale UV proportionally for 1:1 physical density
+        mu, mv = _SD_MESH_UV_SCALE["Mat Ball.FBX"]
+        uv_u = args.uv_wrap * mu
+        uv_v = args.uv_wrap * mv
         mat = build_pbr_material(
             "SD_MatBall_Mat",
             args.maps_dir,
-            uv_scale=(uv_t, uv_t),
-            disp_scale=args.disp_scale / max(1.0, uv_t),
+            uv_scale=(uv_u, uv_v),
+            disp_scale=args.disp_scale / max(1.0, args.uv_wrap),
             normal_format=args.normal_format,
             normal_blend=args.normal_blend,
             ao_strength=args.ao_strength,
@@ -530,22 +838,36 @@ def run_lookdev(args):
         for o in meshes:
             o.data.materials.clear()
             o.data.materials.append(mat)
-            add_adaptive_subsurf(o, pixel_size=0.85, base_levels=1)
-        add_lookdev_ref_balls()
+            add_adaptive_subsurf(o, pixel_size=0.80, base_levels=1)
+        add_lookdev_ref_balls(
+            grey_loc=(-0.62, -0.30, 0.095), chrome_loc=(-0.38, -0.44, 0.095), radius=0.095, include_grayscale_ramp=True
+        )
         add_studio_floor(0.0)
-        setup_camera(scene, location=(1.05, -2.18, 1.18), target=(-0.09, -0.04, 0.45), lens=56.0, res_x=R, res_y=R)
+        setup_camera(scene, location=(1.10, -2.35, 1.18), target=(-0.12, -0.06, 0.42), lens=54.0, res_x=R, res_y=R)
         render_shot(scene, os.path.join(args.out_dir, "01_sd_matball_tomoco.png"))
 
     if "cylinder" in want:
         clear_scene_keep_images(scene)
-        set_world_hdri(scene, sd_hdri_dir, "Soft_1Front_2Backs.exr", strength=1.25, rot_z_deg=-40.0, bg_dim=0.035)
+        scene.view_settings.exposure = args.exposure
+        # High-DR studio_03.exr (DR=307x, dark floor L_dn=0.078) EV-locked + off-camera negative-fill flag
+        set_world_hdri(
+            scene,
+            sd_hdri_dir,
+            "studio_03.exr",
+            bg_dim=0.035,
+            auto_ev=True,
+            ev_offset=0.0,
+            target_key_phi_deg=-35.0,
+        )
+        add_negative_fill_flag("Cyl_NegFill_L", location=(-1.45, -0.45, 0.60), target=(0.0, 0.0, 0.50), size=(2.0, 1.8))
         meshes = import_sd_shape(sd_shapes_dir, "Rounded Cylinder.fbx")
-        uv_t = args.uv_wrap
+        cu, cv = _SD_MESH_UV_SCALE["Rounded Cylinder.fbx"]
+        # Exact 1.000:1.000 isotropic UV aspect ratio (eliminates horizontal logo squash)
         mat = build_pbr_material(
             "SD_Cyl_Mat",
             args.maps_dir,
-            uv_scale=(uv_t * 1.15, uv_t * 0.90),
-            disp_scale=args.disp_scale / max(1.0, uv_t),
+            uv_scale=(args.uv_wrap * cu, args.uv_wrap * cv),
+            disp_scale=args.disp_scale / max(1.0, args.uv_wrap),
             normal_format=args.normal_format,
             normal_blend=args.normal_blend,
             ao_strength=args.ao_strength,
@@ -556,20 +878,33 @@ def run_lookdev(args):
             o.data.materials.clear()
             o.data.materials.append(mat)
             add_adaptive_subsurf(o, pixel_size=0.75, base_levels=2)
+        add_lookdev_ref_balls(grey_loc=(-0.60, -0.34, 0.085), chrome_loc=(-0.41, -0.46, 0.085), radius=0.085)
         add_studio_floor(0.0)
-        setup_camera(scene, location=(0.38, -1.55, 0.68), target=(0.0, 0.0, 0.50), lens=72.0, res_x=R, res_y=R)
+        setup_camera(scene, location=(0.56, -2.08, 0.78), target=(-0.10, 0.0, 0.44), lens=56.0, res_x=R, res_y=R)
         render_shot(scene, os.path.join(args.out_dir, "02_sd_cylinder_camera_wrap.png"))
 
     if "cloth" in want:
         clear_scene_keep_images(scene)
-        set_world_hdri(scene, sd_hdri_dir, "studio_white_soft_light.exr", strength=1.18, rot_z_deg=25.0, bg_dim=0.045)
+        scene.view_settings.exposure = args.exposure
+        set_world_hdri(
+            scene,
+            sd_hdri_dir,
+            "studio_white_umbrella_soft_light.exr",
+            bg_dim=0.045,
+            auto_ev=True,
+            ev_offset=-0.15,
+            target_key_phi_deg=-40.0,
+        )
+        add_negative_fill_flag(
+            "Cloth_NegFill_L", location=(-1.55, -0.35, 0.70), target=(0.0, 0.0, 0.40), size=(2.0, 1.8)
+        )
         meshes = import_sd_shape(sd_shapes_dir, "Cloth.fbx")
-        uv_t = args.uv_wrap * 0.90
+        clu, clv = _SD_MESH_UV_SCALE["Cloth.fbx"]
         mat = build_pbr_material(
             "SD_Cloth_Mat",
             args.maps_dir,
-            uv_scale=(uv_t, uv_t),
-            disp_scale=args.disp_scale / max(1.0, uv_t),
+            uv_scale=(args.uv_wrap * clu * 0.90, args.uv_wrap * clv * 0.90),
+            disp_scale=args.disp_scale / max(1.0, args.uv_wrap * 0.90),
             normal_format=args.normal_format,
             normal_blend=args.normal_blend,
             ao_strength=args.ao_strength,
@@ -586,7 +921,16 @@ def run_lookdev(args):
 
     if "macro" in want:
         clear_scene_keep_images(scene)
-        set_world_hdri(scene, sd_hdri_dir, "studio_03.exr", strength=1.25, rot_z_deg=60.0, bg_dim=0.04)
+        scene.view_settings.exposure = args.exposure
+        set_world_hdri(
+            scene,
+            sd_hdri_dir,
+            "studio_03.exr",
+            bg_dim=0.04,
+            auto_ev=True,
+            ev_offset=0.0,
+            target_key_phi_deg=68.0,
+        )
         bpy.ops.mesh.primitive_grid_add(x_subdivisions=64, y_subdivisions=64, size=1.0, location=(0.0, 0.0, 0.0))
         plane = bpy.context.active_object
         mat = build_pbr_material(
@@ -614,6 +958,7 @@ def run_lookdev(args):
 
     if "hdri_cmp" in want:
         clear_scene_keep_images(scene)
+        scene.view_settings.exposure = args.exposure
         bpy.ops.mesh.primitive_grid_add(x_subdivisions=48, y_subdivisions=48, size=1.0, location=(0.0, 0.0, 0.0))
         plane = bpy.context.active_object
         mat = build_pbr_material(
@@ -629,6 +974,8 @@ def run_lookdev(args):
         )
         plane.data.materials.append(mat)
         add_adaptive_subsurf(plane, pixel_size=0.80, base_levels=1)
+        # Compact 18% grey + chrome calibration pill visibly framed in bottom-left corner of all 4 HDRI quadrants
+        add_lookdev_ref_balls(grey_loc=(-0.105, -0.145, 0.020), chrome_loc=(-0.062, -0.145, 0.020), radius=0.018)
         setup_camera(
             scene,
             location=(0.0, -0.58, 0.27),
@@ -637,26 +984,44 @@ def run_lookdev(args):
             res_x=int(R * 0.625),
             res_y=int(R * 0.46875),
         )
-        for out_fn, h_name, h_str, h_rot in [
-            ("_hdri_tomoco.png", "tomoco_studio.exr", 1.75, 110.0),
-            ("_hdri_daylight.png", "interior_atelier_soft_daylight.exr", 0.38, 55.0),
-            ("_hdri_hardsun.png", "studio_white_hard_sunlight.exr", 0.50, 130.0),
-            ("_hdri_darkrim.png", "studio_black_soft_light.exr", 1.55, 165.0),
+        # All 4 HDRIs strictly EV-normalized to identical 18% middle-grey (L=117.6/255) with oblique grazing key
+        for out_fn, h_name, key_phi in [
+            ("_hdri_tomoco.png", "tomoco_studio.exr", 64.0),
+            ("_hdri_daylight.png", "interior_atelier_soft_daylight.exr", 122.0),
+            ("_hdri_hardsun.png", "glazed_patio.exr", 38.0),
+            ("_hdri_darkrim.png", "studio_black_soft_light.exr", 46.0),
         ]:
-            set_world_hdri(scene, sd_hdri_dir, h_name, strength=h_str, rot_z_deg=h_rot, bg_dim=0.04)
+            set_world_hdri(
+                scene,
+                sd_hdri_dir,
+                h_name,
+                bg_dim=0.04,
+                auto_ev=True,
+                ev_offset=0.0,
+                target_key_phi_deg=key_phi,
+            )
             render_shot(scene, os.path.join(args.out_dir, out_fn))
 
     if "top_tile" in want:
         clear_scene_keep_images(scene)
-        set_world_hdri(scene, sd_hdri_dir, "tomoco_studio.exr", strength=0.45, rot_z_deg=45.0, bg_dim=0.04)
+        scene.view_settings.exposure = args.exposure
+        set_world_hdri(
+            scene,
+            sd_hdri_dir,
+            "tomoco_studio.exr",
+            bg_dim=0.04,
+            auto_ev=True,
+            ev_offset=-0.85,
+            target_key_phi_deg=45.0,
+        )
         add_directional_light(
             scene,
             "RakingSun",
             "SUN",
             location=(-1.4, -1.2, 1.05),
             target=(0.0, 0.0, 0.0),
-            energy=4.5,
-            size_or_angle=2.2,
+            energy=2.4,
+            size_or_angle=1.8,
         )
         bpy.ops.mesh.primitive_grid_add(x_subdivisions=96, y_subdivisions=96, size=2.0, location=(0.0, 0.0, 0.0))
         plane = bpy.context.active_object
@@ -667,36 +1032,54 @@ def run_lookdev(args):
             uv_scale=(rep, rep),
             disp_scale=args.disp_scale * (2.0 / rep),
             normal_format=args.normal_format,
-            normal_blend=max(args.normal_blend, 0.55),
+            normal_blend=max(args.normal_blend, 0.45),
             ao_strength=args.ao_strength,
             roughness_offset=args.roughness_offset,
             use_displacement=True,
         )
         plane.data.materials.append(mat)
         add_adaptive_subsurf(plane, pixel_size=0.85, base_levels=1)
-        setup_camera(scene, location=(0.0, -0.001, 3.15), target=(0.0, 0.0, 0.0), lens=58.0, res_x=R, res_y=R)
+        # True orthographic top-down camera eliminates perspective specular gradient across the tiling plane
+        setup_camera(
+            scene,
+            location=(0.0, 0.0, 3.0),
+            target=(0.0, 0.0, 0.0),
+            res_x=R,
+            res_y=R,
+            ortho_scale=1.92,
+        )
         render_shot(scene, os.path.join(args.out_dir, "06_topdown_4x4_tiling.png"))
 
     if "silhouette" in want:
         clear_scene_keep_images(scene)
-        set_world_hdri(scene, sd_hdri_dir, "studio_black_soft_light.exr", strength=0.85, rot_z_deg=180.0, bg_dim=0.025)
+        # Drop exposure by -1.5 EV on grazing backlit shot to preserve top-surface grain detail under AgX
+        scene.view_settings.exposure = args.exposure - 1.5
+        set_world_hdri(
+            scene,
+            sd_hdri_dir,
+            "studio_black_soft_light.exr",
+            bg_dim=0.02,
+            auto_ev=True,
+            ev_offset=-0.25,
+            target_key_phi_deg=90.0,
+        )
         add_directional_light(
             scene,
             "BackRimKey",
             "AREA",
             location=(0.0, 0.95, 0.34),
             target=(0.0, 0.12, 0.0),
-            energy=28.0,
+            energy=14.0,
             size_or_angle=(1.2, 0.25),
         )
         add_directional_light(
             scene,
-            "SideFill",
+            "SideRimFill",
             "AREA",
-            location=(-0.75, -0.30, 0.45),
+            location=(-0.78, 0.15, 0.42),
             target=(0.0, 0.12, 0.0),
-            energy=4.5,
-            size_or_angle=(0.8, 0.8),
+            energy=3.2,
+            size_or_angle=(0.75, 0.75),
         )
         bpy.ops.mesh.primitive_grid_add(x_subdivisions=48, y_subdivisions=48, size=1.0, location=(0.0, 0.0, 0.0))
         plane = bpy.context.active_object
@@ -723,7 +1106,75 @@ def run_lookdev(args):
         )
         render_shot(scene, os.path.join(args.out_dir, "07_silhouette_8deg_disp.png"))
 
-    compose_grids(args.out_dir)
+    if "diag_split" in want:
+        clear_scene_keep_images(scene)
+        scene.view_settings.exposure = args.exposure
+        set_world_hdri(
+            scene,
+            sd_hdri_dir,
+            "studio_03.exr",
+            bg_dim=0.04,
+            auto_ev=True,
+            ev_offset=0.0,
+            target_key_phi_deg=68.0,
+        )
+        bpy.ops.mesh.primitive_grid_add(x_subdivisions=64, y_subdivisions=64, size=1.0, location=(0.0, 0.0, 0.0))
+        plane = bpy.context.active_object
+        add_adaptive_subsurf(plane, pixel_size=0.70, base_levels=1)
+        setup_camera(
+            scene,
+            location=(0.02, -0.49, 0.41),
+            target=(0.02, 0.125, 0.004),
+            lens=72.0,
+            res_x=int(R * 0.625),
+            res_y=int(R * 0.46875),
+        )
+        # 1) Disp-Only (normal_blend=0)
+        mat_disp = build_pbr_material(
+            "Diag_DispOnly",
+            args.maps_dir,
+            uv_scale=(1.0, 1.0),
+            disp_scale=args.disp_scale,
+            normal_format=args.normal_format,
+            normal_blend=0.0,
+            ao_strength=args.ao_strength,
+            roughness_offset=args.roughness_offset,
+            use_displacement=True,
+        )
+        plane.data.materials.clear()
+        plane.data.materials.append(mat_disp)
+        render_shot(scene, os.path.join(args.out_dir, "_diag_disp_only.png"))
+
+        # 2) Disp + Normal
+        mat_both = build_pbr_material(
+            "Diag_DispNormal",
+            args.maps_dir,
+            uv_scale=(1.0, 1.0),
+            disp_scale=args.disp_scale,
+            normal_format=args.normal_format,
+            normal_blend=args.normal_blend,
+            ao_strength=args.ao_strength,
+            roughness_offset=args.roughness_offset,
+            use_displacement=True,
+        )
+        plane.data.materials.clear()
+        plane.data.materials.append(mat_both)
+        render_shot(scene, os.path.join(args.out_dir, "_diag_disp_normal.png"))
+
+        # 3 & 4) Unlit BaseColor & Unlit Roughness (Standard view transform, EV 0 for accurate value readout)
+        prev_vt = scene.view_settings.view_transform
+        prev_ev = scene.view_settings.exposure
+        scene.view_settings.view_transform = "Standard"
+        scene.view_settings.exposure = 0.0
+        for out_fn, chan in [("_diag_basecolor.png", "basecolor"), ("_diag_roughness.png", "roughness")]:
+            mat_aov = build_unlit_aov_material(f"Diag_{chan}", args.maps_dir, chan, uv_scale=(1.0, 1.0))
+            plane.data.materials.clear()
+            plane.data.materials.append(mat_aov)
+            render_shot(scene, os.path.join(args.out_dir, out_fn))
+        scene.view_settings.view_transform = prev_vt
+        scene.view_settings.exposure = prev_ev
+
+    compose_grids(args.out_dir, args, backend_short)
 
 
 if __name__ == "__main__":

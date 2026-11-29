@@ -17,7 +17,7 @@ from .graph_authoring import GraphAuthoringError
 from .offline_artifacts import _destination, _file, _publish, _sha, resolve_designer_bin_dir
 from .render_process import run_artifact_command
 
-_VALID_SHOTS = ("matball", "cylinder", "cloth", "macro", "hdri_cmp", "top_tile", "silhouette")
+_VALID_SHOTS = ("matball", "cylinder", "cloth", "macro", "hdri_cmp", "top_tile", "silhouette", "diag_split")
 _VALID_PRESETS = ("fast", "audit")
 _VALID_VIEW_TRANSFORMS = ("AgX", "Khronos PBR Neutral", "Filmic", "Standard")
 _DEFAULT_BLENDER_PATHS = (
@@ -83,7 +83,7 @@ def render_lookdev(
     samples: int = 96,
     resolution: int = 1024,
     view_transform: str = "AgX",
-    exposure: float = 0.25,
+    exposure: float = 0.0,
     uv_wrap: float = 3.0,
     top_tile_repeat: float = 3.5,
     timeout_seconds: int = 300,

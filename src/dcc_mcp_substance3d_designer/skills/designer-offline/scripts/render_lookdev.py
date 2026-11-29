@@ -22,7 +22,7 @@ def main(
     samples: int = 96,
     resolution: int = 1024,
     view_transform: str = "AgX",
-    exposure: float = 0.25,
+    exposure: float = 0.0,
     uv_wrap: float = 3.0,
     top_tile_repeat: float = 3.5,
     timeout_seconds: int = 300,

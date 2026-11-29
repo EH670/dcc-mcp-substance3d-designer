@@ -71,18 +71,20 @@ def test_render_lookdev_publishes_verified_manifest_and_supports_overwrite(
         maps_dir=str(lookdev_env["maps_dir"]),
         output_dir=str(lookdev_env["out_dir"]),
         preset="fast",
-        shots=["macro", "top_tile"],
+        shots=["macro", "top_tile", "diag_split"],
         samples=64,
         resolution=1024,
     )
     assert len(captured_commands) == 1
     cmd = captured_commands[0]
     assert "--preset" in cmd and cmd[cmd.index("--preset") + 1] == "fast"
-    assert "--shots" in cmd and cmd[cmd.index("--shots") + 1] == "macro,top_tile"
+    assert "--shots" in cmd and cmd[cmd.index("--shots") + 1] == "macro,top_tile,diag_split"
+    assert "--exposure" in cmd and cmd[cmd.index("--exposure") + 1] == "0.0"
 
     manifest_path = Path(result["manifest_path"])
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert manifest["schema"] == "dcc-mcp.designer-lookdev.v1"
+    assert manifest["exposure"] == 0.0
     assert len(manifest["files"]) == 2
     for item in manifest["files"]:
         rendered = Path(result["output_dir"]) / item["file"]
@@ -156,8 +158,12 @@ def test_render_lookdev_registered_in_both_skills_tools_yaml() -> None:
         matching = [tool for tool in tools if tool["name"] == "render_lookdev"]
         assert len(matching) == 1
         assert matching[0]["execution"] == "async"
+        props = matching[0]["input_schema"]["properties"]
         assert "maps_dir" in matching[0]["input_schema"]["required"]
         assert "output_dir" in matching[0]["input_schema"]["required"]
+        assert "diag_split" in props["shots"]["items"]["enum"]
+        assert props["shots"]["maxItems"] == 8
+        assert props["exposure"]["default"] == 0.0
 
 
 def test_offline_max_bytes_supports_8k_16bit_maps_and_overwrite(
