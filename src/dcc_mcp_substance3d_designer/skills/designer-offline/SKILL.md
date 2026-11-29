@@ -102,6 +102,8 @@ continues to use `designer-session` on a running GUI instance.
 baking. Defaults are unchanged. `cook_package`, `render_archive`, and `render_lookdev`
 support optional `overwrite: true` for iterative refinement. `render_lookdev` invokes
 installed Blender 4.5+/5.x Cycles OptiX headlessly with Substance 3D Designer's official
-`view3d` HDRIs and meshes (`preset: fast` runs `top_tile,macro,hdri_cmp`; `preset: audit`
-runs all 7 views including `matball` with 18% grey/chrome refs, `cylinder`, `cloth`, and
-`silhouette` plus `3x2` contact sheet and `2x2` 4-HDRI comparison matrix).
+`view3d` HDRIs (photometrically EV-locked to 18% middle-grey) and meshes (`preset: fast`
+runs `top_tile,macro,hdri_cmp`; `preset: audit` runs all 8 views including `matball` with
+18% grey/Macbeth/chrome refs, 1:1 UV `cylinder` with negative fill, `cloth`, orthographic
+`top_tile`, `-1.5 EV` backlit `silhouette`, `diag_split` 2x2 Disp-Only/Disp+Normal/BaseColor/Roughness
+AOV strip, plus external-HUD `3x2` contact sheet and EV-locked `2x2` 4-HDRI comparison matrix).

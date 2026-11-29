@@ -388,7 +388,7 @@ tools:
     idempotent_hint: false
 
 - name: render_lookdev
-  description: Render physically based headless Cycles OptiX PBR lookdev shots (SD official Mat Ball + 18% grey/chrome refs, Rounded Cylinder, Cloth, 0deg top-down tiling, 35deg macro, 8deg backlit silhouette, and 2x2 4-HDRI calibration matrix) with true 16-bit displacement.
+  description: Render physically based, 18%-grey EV-calibrated headless Cycles OptiX PBR lookdev shots (SD official Mat Ball + Macbeth grayscale/chrome refs, 1:1 UV Rounded Cylinder + negative fill, Cloth, orthographic 0deg top-down tiling, 35deg macro, -1.5EV 8deg backlit silhouette, EV-locked 2x2 4-HDRI matrix, and 2x2 Disp-Only/Normal/BaseColor/Roughness AOV diagnostics) with true 16-bit displacement.
   input_schema:
     type: object
     additionalProperties: false
@@ -407,10 +407,10 @@ tools:
       shots:
         type: array
         minItems: 1
-        maxItems: 7
+        maxItems: 8
         items:
           type: string
-          enum: [matball, cylinder, cloth, macro, hdri_cmp, top_tile, silhouette]
+          enum: [matball, cylinder, cloth, macro, hdri_cmp, top_tile, silhouette, diag_split]
       normal_format:
         type: string
         enum: [dx, gl]
@@ -452,7 +452,7 @@ tools:
         type: number
         minimum: -6
         maximum: 6
-        default: 0.25
+        default: 0.0
       uv_wrap:
         type: number
         minimum: 0.25
