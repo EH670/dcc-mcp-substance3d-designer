@@ -52,12 +52,38 @@ def _matches(definition: Any, query: str, only_module: str | None) -> bool:
     return query.casefold() in haystack.casefold()
 
 
+def _resolve_graph_or_open() -> Any | None:
+    """Return active graph, or fall back to any open user package's compositing graph."""
+    try:
+        return checked_graph()
+    except api.GraphAuthoringError as exc:
+        if exc.code != "NO_ACTIVE_GRAPH":
+            raise
+    try:
+        from sd.api.sdgraph import SDGraph
+
+        for pkg in api.items(api.package_manager().getUserPackages()):
+            for res in api.items(pkg.getChildrenResources(True)):
+                if isinstance(res, SDGraph):
+                    return res
+    except Exception:
+        return None
+    return None
+
+
 def list_node_modules(query: str = "", offset: int = 0, limit: int = 100) -> dict[str, Any]:
-    """Report the node modules available to the active graph, with counts."""
+    """Report the node modules available to the active graph (or any open package graph), with counts."""
     page([], offset, limit)
     if not isinstance(query, str) or len(query) > 128:
         raise api.GraphAuthoringError("query must contain at most 128 characters", "INVALID_QUERY")
-    graph = checked_graph()
+    graph = _resolve_graph_or_open()
+    if graph is None:
+        return {
+            "graph_uid": None,
+            "note": "No open Designer graph; reporting host module capabilities instead.",
+            "capabilities": module_capabilities(),
+            **page([], offset, limit),
+        }
     counts: dict[str, int] = {}
     for definition in _definitions(graph):
         if not _matches(definition, query, None):

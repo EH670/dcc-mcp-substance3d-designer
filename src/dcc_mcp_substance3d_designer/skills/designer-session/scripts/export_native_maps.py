@@ -7,7 +7,20 @@ from dcc_mcp_substance3d_designer.skill_support import typed_result
 
 
 @skill_entry
-def main(output_dir: str, outputs: list, expected_graph_uid: str, max_resolution: int = 2048, **_kwargs):
+def main(
+    output_dir: str,
+    outputs: list,
+    expected_graph_uid: str,
+    max_resolution: int = 2048,
+    overwrite: bool = False,
+    **_kwargs,
+):
     return typed_result(
-        "Exported native graph textures", export_native_maps, output_dir, outputs, expected_graph_uid, max_resolution
+        "Exported native graph textures",
+        export_native_maps,
+        output_dir,
+        outputs,
+        expected_graph_uid,
+        max_resolution,
+        overwrite,
     )

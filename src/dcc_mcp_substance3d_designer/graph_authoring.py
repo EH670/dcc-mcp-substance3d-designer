@@ -534,15 +534,16 @@ def save_package_as(path: str, expected_graph_uid: str | None = None) -> dict[st
     return {"package_path": str(resolved), "saved": True}
 
 
-def close_package() -> dict[str, Any]:
+def close_package(force: bool = False) -> dict[str, Any]:
     package = active_package()
     resolved_path = package_path(package)
-    if package.isModified():
-        raise GraphAuthoringError("Save the modified package before closing", "PACKAGE_MODIFIED")
+    was_modified = bool(package.isModified())
+    if was_modified and not force:
+        raise GraphAuthoringError("Save the modified package before closing (or pass force=true)", "PACKAGE_MODIFIED")
     result = package_manager().unloadUserPackage(package)
     if result is False:
         raise GraphAuthoringError("Designer could not close the package", "PACKAGE_CLOSE_FAILED")
-    return {"package_path": resolved_path, "closed": True}
+    return {"package_path": resolved_path, "closed": True, "discarded_changes": bool(force and was_modified)}
 
 
 def import_resource(path: str, kind: str, embed: bool = False) -> dict[str, Any]:
@@ -562,7 +563,16 @@ def import_resource(path: str, kind: str, embed: bool = False) -> dict[str, Any]
 
     from sd.api.sdresource import EmbedMethod
 
-    method = EmbedMethod.Embedded if embed else EmbedMethod.Linked
+    # SD 16.x SDK defines EmbedMethod.{Linked, CopiedAndLinked, BinaryEmbedded} (no Embedded).
+    if embed:
+        method = (
+            getattr(EmbedMethod, "CopiedAndLinked", None)
+            or getattr(EmbedMethod, "BinaryEmbedded", None)
+            or getattr(EmbedMethod, "Embedded", None)
+            or EmbedMethod.Linked
+        )
+    else:
+        method = EmbedMethod.Linked
     if resolved_kind == "bitmap":
         from sd.api.sdresourcebitmap import SDResourceBitmap
 
@@ -577,6 +587,7 @@ def import_resource(path: str, kind: str, embed: bool = False) -> dict[str, Any]
         "resource_path": str(resource_path),
         "kind": resolved_kind,
         "embedded": bool(embed),
+        "embed_method": str(getattr(method, "name", method)),
         "resource_url": str(value(resource, "getUrl", "getIdentifier") or ""),
     }
 
@@ -594,19 +605,22 @@ def export_maps(
     return export(output_dir, image_format, bit_depth, color_space, expected_graph_uid, output_color_spaces)
 
 
-def export_sbsar(path: str) -> dict[str, str]:
+def export_sbsar(path: str, overwrite: bool = False) -> dict[str, Any]:
     destination = Path(path).expanduser().resolve()
     if destination.suffix.casefold() != ".sbsar":
         raise GraphAuthoringError("SBSAR path must end with .sbsar", "INVALID_SBSAR_PATH")
-    if destination.exists():
-        raise GraphAuthoringError("Use a fresh SBSAR destination", "SBSAR_ALREADY_EXISTS")
+    existed = destination.exists()
+    if existed and not overwrite:
+        raise GraphAuthoringError("Use a fresh SBSAR destination or pass overwrite=true", "SBSAR_ALREADY_EXISTS")
 
     from sd.api.sbs.sdsbsarexporter import SDSBSARExporter
 
     package = active_package()
     destination.parent.mkdir(parents=True, exist_ok=True)
+    if existed and overwrite:
+        destination.unlink()
     exporter = SDSBSARExporter.sNew()
     result = exporter.exportPackageToSBSAR(package, str(destination))
     if result is False or not destination.is_file() or not destination.stat().st_size:
         raise GraphAuthoringError("Designer did not produce the SBSAR artifact", "SBSAR_EXPORT_FAILED")
-    return {"sbsar_path": str(destination)}
+    return {"sbsar_path": str(destination), "overwritten": bool(existed and overwrite)}

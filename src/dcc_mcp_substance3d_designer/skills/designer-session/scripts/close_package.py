@@ -9,5 +9,5 @@ from dcc_mcp_substance3d_designer.skill_support import typed_result
 
 
 @skill_entry
-def main(**_kwargs):
-    return typed_result("Closed Designer package", close_package)
+def main(force: bool = False, **_kwargs):
+    return typed_result("Closed Designer package", close_package, force)

@@ -9,5 +9,5 @@ from dcc_mcp_substance3d_designer.skill_support import typed_result
 
 
 @skill_entry
-def main(path: str, **_kwargs):
-    return typed_result("Exported Designer SBSAR", export_sbsar, path)
+def main(path: str, overwrite: bool = False, **_kwargs):
+    return typed_result("Exported Designer SBSAR", export_sbsar, path, overwrite)

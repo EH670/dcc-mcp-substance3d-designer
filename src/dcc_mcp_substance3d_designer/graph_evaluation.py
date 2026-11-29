@@ -16,7 +16,11 @@ from .render_process import run_renderer
 
 
 def export_native_maps(
-    output_dir: str, outputs: list[dict], expected_graph_uid: str, max_resolution: int = 2048
+    output_dir: str,
+    outputs: list[dict],
+    expected_graph_uid: str,
+    max_resolution: int = 2048,
+    overwrite: bool = False,
 ) -> dict:
     from sd.api.sdproperty import SDPropertyCategory
 
@@ -43,9 +47,9 @@ def export_native_maps(
             raise api.GraphAuthoringError("Selected output property is missing", "PORT_NOT_FOUND")
         selected.append((name, node, prop))
     destination = Path(output_dir).expanduser().resolve()
-    if destination.exists() or destination.is_symlink():
-        raise api.GraphAuthoringError("Use a fresh output directory", "OUTPUT_EXISTS")
-    evaluate_graph(expected_graph_uid, 128, max_resolution)
+    if destination.is_symlink() or (destination.exists() and not overwrite):
+        raise api.GraphAuthoringError("Use a fresh output directory or pass overwrite=true", "OUTPUT_EXISTS")
+    evaluate_graph(expected_graph_uid, 1000, max_resolution)
     textures = []
     for name, node, prop in selected:
         wrapped = node.getPropertyValue(prop)
@@ -91,8 +95,15 @@ def export_native_maps(
                     "image_metadata": metadata,
                 }
             )
-        if destination.exists() or destination.is_symlink():
-            raise api.GraphAuthoringError("Use a fresh output directory", "OUTPUT_EXISTS")
+        if destination.is_symlink():
+            raise api.GraphAuthoringError("Refusing symlink output directory", "OUTPUT_EXISTS")
+        if destination.exists():
+            if not overwrite:
+                raise api.GraphAuthoringError("Use a fresh output directory or pass overwrite=true", "OUTPUT_EXISTS")
+            if destination.is_dir():
+                shutil.rmtree(destination)
+            else:
+                destination.unlink()
         staging.rename(destination)
     return {
         "graph_uid": expected_graph_uid,
@@ -104,15 +115,31 @@ def export_native_maps(
 def validate_resolution_budget(graph: Any, max_resolution: int) -> None:
     from sd.api.sdproperty import SDPropertyCategory
 
-    if type(max_resolution) is not int or max_resolution not in (256, 512, 1024, 2048, 4096):
+    if type(max_resolution) is not int or max_resolution not in (256, 512, 1024, 2048, 4096, 8192):
         raise api.GraphAuthoringError("Unsupported resolution budget", "INVALID_RESOLUTION_BUDGET")
     maximum = max_resolution.bit_length() - 1
     prop = graph.getPropertyFromId("$outputsize", SDPropertyCategory.Input)
-    if prop is None or graph.getPropertyInheritanceMethod(prop).name != "Absolute":
+    if prop is None:
+        raise api.GraphAuthoringError("Graph $outputsize property is unavailable", "RESOLUTION_UNPROVEN")
+    inheritance = graph.getPropertyInheritanceMethod(prop).name
+    raw_base = api.json_value(graph.getPropertyValue(prop))
+    if inheritance == "Absolute":
+        base = raw_base
+    elif inheritance == "RelativeToParent":
+        # Standard SD graphs use RelativeToParent (e.g. [0, 0] -> host parent size, typically 1024..max_resolution).
+        # Treat positive amplification relative to parent conservatively against maximum.
+        if not isinstance(raw_base, list) or len(raw_base) != 2 or any(type(x) is not int for x in raw_base):
+            raise api.GraphAuthoringError("Graph output size is unavailable", "RESOLUTION_UNPROVEN")
+        if any(x > 0 for x in raw_base):
+            raise api.GraphAuthoringError(
+                "Positive RelativeToParent graph amplification exceeds bounded resolution", "RESOLUTION_UNPROVEN"
+            )
+        parent_exp = min(10, maximum)
+        base = [max(0, parent_exp + x) for x in raw_base]
+    else:
         raise api.GraphAuthoringError(
-            "Set an absolute graph output size before bounded evaluation", "RESOLUTION_UNPROVEN"
+            "Set an Absolute or RelativeToParent graph output size before bounded evaluation", "RESOLUTION_UNPROVEN"
         )
-    base = api.json_value(graph.getPropertyValue(prop))
 
     def checked(size):
         if (
@@ -209,9 +236,12 @@ def export_maps(
         raise api.GraphAuthoringError("Color-space overrides must name graph outputs", "INVALID_OUTPUT_OVERRIDE")
     if any(not isinstance(space, str) or not api._COLOR_SPACE.fullmatch(space) for space in spaces.values()):
         raise api.GraphAuthoringError("Invalid per-output color space", "INVALID_COLOR_SPACE")
-    executable = shutil.which("sbsrender")
-    if executable is None:
-        raise api.GraphAuthoringError("Official sbsrender is unavailable", "SBSRENDER_UNAVAILABLE")
+    from .offline_artifacts import installed_tool
+
+    try:
+        executable = str(installed_tool("sbsrender"))
+    except api.GraphAuthoringError as exc:
+        raise api.GraphAuthoringError("Official sbsrender is unavailable", "SBSRENDER_UNAVAILABLE") from exc
     destination = Path(output_dir).expanduser().resolve()
     destination.mkdir(parents=True, exist_ok=True)
     # A fresh directory prevents any previous file from proving export success.
