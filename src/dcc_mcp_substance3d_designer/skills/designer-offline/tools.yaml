@@ -149,6 +149,9 @@ tools:
         minimum: 1
         maximum: 600
         default: 300
+      overwrite:
+        type: boolean
+        default: false
   output_schema:
     type: object
     oneOf:
@@ -261,6 +264,9 @@ tools:
         minimum: 1
         maximum: 600
         default: 300
+      overwrite:
+        type: boolean
+        default: false
   output_schema:
     type: object
     oneOf:
@@ -376,6 +382,126 @@ tools:
   job_strategy: monolithic
   timeout_hint_secs: 1260
   source_file: scripts/bake_position_map.py
+  annotations:
+    read_only_hint: false
+    destructive_hint: false
+    idempotent_hint: false
+
+- name: render_lookdev
+  description: Render physically based headless Cycles OptiX PBR lookdev shots (SD official Mat Ball + 18% grey/chrome refs, Rounded Cylinder, Cloth, 0deg top-down tiling, 35deg macro, 8deg backlit silhouette, and 2x2 4-HDRI calibration matrix) with true 16-bit displacement.
+  input_schema:
+    type: object
+    additionalProperties: false
+    required: [maps_dir, output_dir]
+    properties:
+      maps_dir:
+        type: string
+        minLength: 1
+      output_dir:
+        type: string
+        minLength: 1
+      preset:
+        type: string
+        enum: [fast, audit]
+        default: fast
+      shots:
+        type: array
+        minItems: 1
+        maxItems: 7
+        items:
+          type: string
+          enum: [matball, cylinder, cloth, macro, hdri_cmp, top_tile, silhouette]
+      normal_format:
+        type: string
+        enum: [dx, gl]
+        default: dx
+      disp_scale:
+        type: number
+        minimum: 0
+        maximum: 1
+        default: 0.022
+      normal_blend:
+        type: number
+        minimum: 0
+        maximum: 2
+        default: 0.35
+      ao_strength:
+        type: number
+        minimum: 0
+        maximum: 1
+        default: 0.18
+      roughness_offset:
+        type: number
+        minimum: -1
+        maximum: 1
+        default: 0.0
+      samples:
+        type: integer
+        minimum: 16
+        maximum: 512
+        default: 96
+      resolution:
+        type: integer
+        enum: [512, 768, 1024, 1536, 2048]
+        default: 1024
+      view_transform:
+        type: string
+        enum: [AgX, Khronos PBR Neutral, Filmic, Standard]
+        default: AgX
+      exposure:
+        type: number
+        minimum: -6
+        maximum: 6
+        default: 0.25
+      uv_wrap:
+        type: number
+        minimum: 0.25
+        maximum: 16
+        default: 3.0
+      top_tile_repeat:
+        type: number
+        minimum: 1
+        maximum: 12
+        default: 3.5
+      timeout_seconds:
+        type: integer
+        minimum: 10
+        maximum: 600
+        default: 300
+      overwrite:
+        type: boolean
+        default: false
+  output_schema:
+    type: object
+    oneOf:
+    - required: [success, message]
+      properties:
+        success:
+          type: boolean
+        message:
+          type: string
+        context:
+          type: object
+    - required: [job_id, core_job_id, job_id_owner, status, core_poll]
+      properties:
+        job_id:
+          type: string
+        core_job_id:
+          type: string
+        job_id_owner:
+          enum: [core]
+        status:
+          type: string
+        core_poll:
+          type: object
+  read_only: false
+  destructive: false
+  idempotent: false
+  execution: async
+  affinity: any
+  job_strategy: monolithic
+  timeout_hint_secs: 660
+  source_file: scripts/render_lookdev.py
   annotations:
     read_only_hint: false
     destructive_hint: false

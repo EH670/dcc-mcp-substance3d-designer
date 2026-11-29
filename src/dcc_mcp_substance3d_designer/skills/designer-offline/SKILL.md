@@ -13,8 +13,8 @@ metadata:
     version: "0.9.0" # x-release-please-version
     layer: task
     stage: production
-    search-hint: "offline substance designer cook SBS SBSAR render CLI GPU engine d3d11 Vulkan maps headless mesh baker color material vertex IDs position artifacts"
-    tags: "substance,designer,offline,cook,render,gpu,engine,baker,color-id,position,artifacts"
+    search-hint: "offline substance designer cook SBS SBSAR render CLI GPU engine d3d11 Vulkan maps headless lookdev blender cycles optix matball silhouette hdri mesh baker color material vertex IDs position artifacts"
+    tags: "substance,designer,offline,cook,render,lookdev,optix,cycles,gpu,engine,baker,color-id,position,artifacts"
     tools: tools.yaml
 ---
 
@@ -89,8 +89,9 @@ compiled interface. Unknown image inputs are rejected. Fixed compiled defaults
 remain unchanged; output dimensions must match the requested resolution.
 
 Native processes use the adapter's existing owned process-tree supervisor;
-timeouts and cleanup failures reject the artifact. Output publication never
-overwrites an existing directory. Windows sharing violations while reading an
+timeouts and cleanup failures reject the artifact. Output publication refuses
+existing directories unless `overwrite: true` is explicitly passed on supported
+tools. Windows sharing violations while reading an
 atomic process receipt retry for at most 0.5 seconds within the existing
 deadline; malformed receipts and other file errors remain failures. CLI log
 cleanup shares that same deadline and retains native diagnostics before removal.
@@ -98,9 +99,9 @@ Graph authoring through the Designer SDK
 continues to use `designer-session` on a running GUI instance.
 
 8K is an explicit optional resolution for cooking, rendering and Position/Color
-baking. Defaults are unchanged. 8K has four times the texels of 4K; complete
-32-bit RGB decoding alone requires 0.75 GiB before validation copies and native
-engine allocations. Engine support and available memory require actual native
-execution. Lower native output dimensions are rejected, never relabelled as 8K.
-The existing 128 MiB per-file input limit remains enforced. Coverage and seam
-acceptance remain the caller's responsibility at the actual requested resolution.
+baking. Defaults are unchanged. `cook_package`, `render_archive`, and `render_lookdev`
+support optional `overwrite: true` for iterative refinement. `render_lookdev` invokes
+installed Blender 4.5+/5.x Cycles OptiX headlessly with Substance 3D Designer's official
+`view3d` HDRIs and meshes (`preset: fast` runs `top_tile,macro,hdri_cmp`; `preset: audit`
+runs all 7 views including `matball` with 18% grey/chrome refs, `cylinder`, `cloth`, and
+`silhouette` plus `3x2` contact sheet and `2x2` 4-HDRI comparison matrix).
