@@ -24,7 +24,7 @@ def main(
     view_transform: str = "AgX",
     exposure: float = 0.0,
     uv_wrap: float = 3.0,
-    top_tile_repeat: float = 3.5,
+    top_tile_repeat: float = 4.0,
     timeout_seconds: int = 300,
     overwrite: bool = False,
     **_kwargs,

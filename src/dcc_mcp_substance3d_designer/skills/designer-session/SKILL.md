@@ -13,8 +13,8 @@ metadata:
     version: "0.9.0" # x-release-please-version
     layer: bootstrap
     stage: bootstrap
-    search-hint: "substance designer typed graph nodes connections parameters RGBA gradient keys outputs package sbs sbsar render maps inspect"
-    tags: "substance, designer, package, graph, node, connection, parameter, gradient, output, sbsar, render, inspect"
+    search-hint: "substance designer typed graph nodes connections parameters RGBA gradient keys outputs package sbs sbsar render maps lookdev inspect"
+    tags: "substance, designer, package, graph, node, connection, parameter, gradient, output, sbsar, render, lookdev, inspect"
     tools: tools.yaml
 ---
 
@@ -104,6 +104,10 @@ editable source graph topology.
 The higher-level procedural and imported-PBR tools remain available for common
 material recipes. Use the granular tools when the graph topology or package
 lifecycle must be controlled and verified step by step.
+
+## Headless PBR Lookdev (`render_lookdev`)
+
+After exporting PBR maps (`export_maps` or `export_native_maps`), use `render_lookdev` to visually audit material realism in headless Blender 4.5+/5.x Cycles OptiX using Substance 3D Designer's official `view3d` HDRIs and shapes (`Mat Ball.FBX`, `Rounded Cylinder.fbx`, `Cloth.fbx`), photometric 18%-grey EV lock, true world-space displacement, and unlit BaseColor/Roughness AOV diagnostics. `preset: fast` renders `top_tile` (4×4 ortho), `macro`, and `hdri_cmp`; `preset: audit` renders all 8 calibrated shots plus the HUD contact sheet with SHA-256 verified output files.
 
 ## Native graph views
 

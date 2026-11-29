@@ -117,6 +117,13 @@ def test_render_lookdev_publishes_verified_manifest_and_supports_overwrite(
         ({"normal_format": "vulkan"}, "INVALID_LOOKDEV_REQUEST"),
         ({"samples": 8}, "INVALID_LOOKDEV_REQUEST"),
         ({"resolution": 3000}, "INVALID_LOOKDEV_REQUEST"),
+        ({"uv_wrap": 0.0}, "INVALID_LOOKDEV_REQUEST"),
+        ({"uv_wrap": 0.1}, "INVALID_LOOKDEV_REQUEST"),
+        ({"top_tile_repeat": 0.0}, "INVALID_LOOKDEV_REQUEST"),
+        ({"top_tile_repeat": 0.5}, "INVALID_LOOKDEV_REQUEST"),
+        ({"disp_scale": float("nan")}, "INVALID_LOOKDEV_REQUEST"),
+        ({"exposure": float("inf")}, "INVALID_LOOKDEV_REQUEST"),
+        ({"ao_strength": True}, "INVALID_LOOKDEV_REQUEST"),
         ({"timeout_seconds": 5}, "INVALID_RENDER_TIMEOUT"),
     ],
 )
@@ -133,6 +140,45 @@ def test_render_lookdev_rejects_invalid_arguments_before_process(
             **kwargs,
         )
     assert exc_info.value.code == expected_code
+
+
+def test_resolve_sd_view3d_fails_closed_when_env_invalid(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DCC_MCP_SUBSTANCE3D_DESIGNER_VIEW3D", str(tmp_path / "missing_view3d"))
+    with pytest.raises(GraphAuthoringError) as exc_info:
+        lookdev_artifacts.resolve_sd_view3d_dir()
+    assert exc_info.value.code == "LOOKDEV_ASSETS_UNAVAILABLE"
+
+
+def test_render_lookdev_accepts_case_insensitive_and_gl_displacement_stems(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    maps_dir = tmp_path / "maps_upper"
+    maps_dir.mkdir()
+    (maps_dir / "Diffuse.PNG").write_bytes(_fake_png())
+    (maps_dir / "Normal_GL.PNG").write_bytes(_fake_png())
+    (maps_dir / "Displacement.EXR").write_bytes(b"fake-exr")
+
+    blender = tmp_path / "blender.exe"
+    blender.write_bytes(b"fake")
+    view3d = tmp_path / "view3d"
+    view3d.mkdir()
+    monkeypatch.setenv("DCC_MCP_BLENDER_BIN", str(blender))
+    monkeypatch.setenv("DCC_MCP_SUBSTANCE3D_DESIGNER_VIEW3D", str(view3d))
+
+    captured: list[list[str]] = []
+
+    def fake_run(command: list[str], log: Path, timeout: int = 300) -> None:
+        captured.append(command)
+        out_dir = Path(command[command.index("--out-dir") + 1])
+        (out_dir / "06_topdown_4x4_tiling.png").write_bytes(_fake_png(16, 16))
+        log.write_text("ok\n", encoding="utf-8")
+
+    monkeypatch.setattr(lookdev_artifacts, "run_artifact_command", fake_run)
+    res = lookdev_artifacts.render_lookdev(maps_dir=str(maps_dir), output_dir=str(tmp_path / "out"))
+    cmd = captured[0]
+    assert cmd[cmd.index("--top-tile-repeat") + 1] == "4.0"
+    manifest = json.loads(Path(res["manifest_path"]).read_text(encoding="utf-8"))
+    assert manifest["top_tile_repeat"] == 4.0
 
 
 def test_render_lookdev_fails_when_worker_produces_no_png(
@@ -163,7 +209,57 @@ def test_render_lookdev_registered_in_both_skills_tools_yaml() -> None:
         assert "output_dir" in matching[0]["input_schema"]["required"]
         assert "diag_split" in props["shots"]["items"]["enum"]
         assert props["shots"]["maxItems"] == 8
+        assert props["shots"]["uniqueItems"] is True
         assert props["exposure"]["default"] == 0.0
+        assert props["top_tile_repeat"]["default"] == 4.0
+
+
+def test_lookdev_worker_cli_validation_case_insensitive_maps_and_studio_invariants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib
+
+    monkeypatch.setitem(sys.modules, "bpy", ModuleType("bpy"))
+    monkeypatch.setitem(sys.modules, "mathutils", ModuleType("mathutils"))
+    if "numpy" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "numpy", ModuleType("numpy"))
+    worker = importlib.import_module("dcc_mcp_substance3d_designer.lookdev_blender_worker")
+    worker = importlib.reload(worker)
+
+    # 1. Case-insensitive map lookup (cross-platform parity with lookdev_artifacts)
+    maps = tmp_path / "case_maps"
+    maps.mkdir()
+    (maps / "BaseColor.PNG").write_bytes(_fake_png())
+    (maps / "Normal_GL.PNG").write_bytes(_fake_png())
+    assert Path(worker.find_map(str(maps), ["basecolor"])).name == "BaseColor.PNG"
+    assert Path(worker.find_map(str(maps), ["normal", "normal_gl"])).name == "Normal_GL.PNG"
+
+    # 2. Worker CLI validation rejects degenerate/nonfinite values and unknown shots
+    base_argv = ["--maps-dir", str(maps), "--out-dir", str(tmp_path / "o"), "--sd-view3d-dir", str(tmp_path)]
+    assert worker.validate_args(worker.parse_args(base_argv)) == set(worker.PRESET_MAP["audit"].split(","))
+    for bad in (
+        ["--uv-wrap", "0"],
+        ["--top-tile-repeat", "-1"],
+        ["--disp-scale", "nan"],
+        ["--res", "16"],
+        ["--samples", "0"],
+        ["--shots", "nonexistent_cam"],
+    ):
+        with pytest.raises(SystemExit):
+            worker.validate_args(worker.parse_args([*base_argv, *bad]))
+
+    # 3. Studio calibration & Cycles/Blender 4.5+ regression invariants
+    src = Path(worker.__file__).read_text(encoding="utf-8")
+    assert 'n_disp.space = "WORLD"' in src
+    assert "transform_apply(location=False, rotation=False, scale=True)" in src
+    assert '"StudioFloor_Mat"' in src
+    assert "flag.visible_shadow = False" in src
+    assert "sp.visible_diffuse = False" in src
+    assert "before = set(bpy.context.scene.objects)" in src
+    assert 'hasattr(mod, "use_adaptive_subdivision")' in src
+    assert "scene.cycles.use_denoising = False" in src
+    assert '"METAL"' in src
+    assert '"Filmic"' in src
 
 
 def test_offline_max_bytes_supports_8k_16bit_maps_and_overwrite(

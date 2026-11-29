@@ -1977,7 +1977,7 @@ tools:
     destructive_hint: false
     idempotent_hint: true
 - name: render_lookdev
-  description: Render physically based, 18%-grey EV-calibrated headless Cycles OptiX PBR lookdev shots (SD official Mat Ball + Macbeth grayscale/chrome refs, 1:1 UV Rounded Cylinder + negative fill, Cloth, orthographic 0deg top-down tiling, 35deg macro, -1.5EV 8deg backlit silhouette, EV-locked 2x2 4-HDRI matrix, and 2x2 Disp-Only/Normal/BaseColor/Roughness AOV diagnostics) without blocking Designer's UI thread.
+  description: Render physically based, 18%-grey EV-calibrated headless Cycles OptiX PBR lookdev shots (SD official Mat Ball + 6-step greyscale/chrome refs, 1:1 UV Rounded Cylinder + negative fill, Cloth, orthographic 0deg 4x4 top-down tiling, 35deg macro, -1.85EV 8deg backlit silhouette, 2x2 4-HDRI matrix, and 2x2 Disp-Only/Normal/BaseColor/Raw-Roughness AOV diagnostics) without blocking Designer's UI thread.
   input_schema:
     type: object
     additionalProperties: false
@@ -1997,6 +1997,7 @@ tools:
         type: array
         minItems: 1
         maxItems: 8
+        uniqueItems: true
         items:
           type: string
           enum: [matball, cylinder, cloth, macro, hdri_cmp, top_tile, silhouette, diag_split]
@@ -2051,7 +2052,7 @@ tools:
         type: number
         minimum: 1
         maximum: 12
-        default: 3.5
+        default: 4.0
       timeout_seconds:
         type: integer
         minimum: 10

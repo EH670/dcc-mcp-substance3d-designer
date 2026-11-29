@@ -7,6 +7,7 @@ HDRIs/meshes, and SHA-256 verified manifest publication.
 
 from __future__ import annotations
 
+import math
 import os
 import shutil
 import tempfile
@@ -56,14 +57,24 @@ def resolve_sd_view3d_dir() -> Path:
         path = Path(configured).expanduser().resolve()
         if path.is_dir():
             return path
+        raise GraphAuthoringError(
+            "Configured DCC_MCP_SUBSTANCE3D_DESIGNER_VIEW3D does not exist",
+            "LOOKDEV_ASSETS_UNAVAILABLE",
+        )
     bin_dir = resolve_designer_bin_dir()
     if bin_dir is not None:
-        candidate = bin_dir / "resources" / "view3d"
-        if candidate.is_dir():
-            return candidate
-    fallback = Path(r"C:\Program Files\Adobe\Adobe Substance 3D Designer\resources\view3d")
-    if fallback.is_dir():
-        return fallback
+        for candidate in (
+            bin_dir / "resources" / "view3d",
+            bin_dir.parent / "Resources" / "view3d",
+        ):
+            if candidate.is_dir():
+                return candidate
+    for fallback in (
+        Path(r"C:\Program Files\Adobe\Adobe Substance 3D Designer\resources\view3d"),
+        Path("/Applications/Adobe Substance 3D Designer.app/Contents/Resources/view3d"),
+    ):
+        if fallback.is_dir():
+            return fallback
     raise GraphAuthoringError(
         "Substance 3D Designer view3d assets directory not found; set DCC_MCP_SUBSTANCE3D_DESIGNER_VIEW3D",
         "LOOKDEV_ASSETS_UNAVAILABLE",
@@ -85,7 +96,7 @@ def render_lookdev(
     view_transform: str = "AgX",
     exposure: float = 0.0,
     uv_wrap: float = 3.0,
-    top_tile_repeat: float = 3.5,
+    top_tile_repeat: float = 4.0,
     timeout_seconds: int = 300,
     overwrite: bool = False,
 ) -> dict[str, Any]:
@@ -93,10 +104,23 @@ def render_lookdev(
     maps_path = Path(maps_dir).expanduser().resolve()
     if not maps_path.is_dir():
         raise GraphAuthoringError("maps_dir does not exist or is not a directory", "INVALID_LOOKDEV_REQUEST")
+    recognized_stems = {
+        "basecolor",
+        "base_color",
+        "albedo",
+        "diffuse",
+        "normal",
+        "normal_dx",
+        "normal_gl",
+        "height",
+        "displacement",
+        "disp",
+        "roughness",
+    }
+    recognized_exts = {".png", ".exr", ".tif", ".tiff", ".jpg"}
     if not any(
-        (maps_path / f"{stem}{ext}").is_file()
-        for stem in ("basecolor", "base_color", "albedo", "normal", "height", "roughness")
-        for ext in (".png", ".exr", ".tif", ".tiff", ".jpg")
+        p.is_file() and p.stem.lower() in recognized_stems and p.suffix.lower() in recognized_exts
+        for p in maps_path.iterdir()
     ):
         raise GraphAuthoringError("maps_dir contains no recognized PBR texture maps", "INVALID_LOOKDEV_REQUEST")
 
@@ -118,6 +142,21 @@ def render_lookdev(
         raise GraphAuthoringError("normal_format must be 'dx' or 'gl'", "INVALID_LOOKDEV_REQUEST")
     if view_transform not in _VALID_VIEW_TRANSFORMS:
         raise GraphAuthoringError("Unsupported view_transform", "INVALID_LOOKDEV_REQUEST")
+    for pname, pval, lo, hi, strict_lo in (
+        ("disp_scale", disp_scale, 0.0, 1.0, False),
+        ("normal_blend", normal_blend, 0.0, 2.0, False),
+        ("ao_strength", ao_strength, 0.0, 1.0, False),
+        ("roughness_offset", roughness_offset, -1.0, 1.0, False),
+        ("exposure", exposure, -6.0, 6.0, False),
+        ("uv_wrap", uv_wrap, 0.25, 16.0, False),
+        ("top_tile_repeat", top_tile_repeat, 1.0, 12.0, False),
+    ):
+        if isinstance(pval, bool) or not isinstance(pval, (int, float)) or not math.isfinite(float(pval)):
+            raise GraphAuthoringError(f"{pname} must be a finite number", "INVALID_LOOKDEV_REQUEST")
+        fval = float(pval)
+        if (fval <= lo if strict_lo else fval < lo) or fval > hi:
+            bracket = "(" if strict_lo else "["
+            raise GraphAuthoringError(f"{pname} must be within {bracket}{lo}, {hi}]", "INVALID_LOOKDEV_REQUEST")
     if type(samples) is not int or not 16 <= samples <= 512:
         raise GraphAuthoringError("samples must be an integer in 16..512", "INVALID_LOOKDEV_REQUEST")
     if type(resolution) is not int or resolution not in (512, 768, 1024, 1536, 2048):
