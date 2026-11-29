@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "dcc-mcp-substance3d-designer"
-version = "0.9.0"
+version = "0.10.0"
 description = "Substance 3D Designer adapter for the DCC Model Context Protocol ecosystem"
 authors = [{ name = "Long Hao", email = "hal.long@outlook.com" }]
 readme = "README.md"

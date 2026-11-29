@@ -10,7 +10,7 @@ allowed-tools: Python
 metadata:
   dcc-mcp:
     dcc: substance3d_designer
-    version: "0.9.0" # x-release-please-version
+    version: "0.10.0" # x-release-please-version
     layer: bootstrap
     stage: bootstrap
     search-hint: "substance designer typed graph nodes connections parameters RGBA gradient keys outputs package sbs sbsar render maps lookdev inspect"
