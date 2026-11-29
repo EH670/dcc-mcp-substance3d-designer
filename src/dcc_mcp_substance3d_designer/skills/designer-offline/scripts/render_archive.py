@@ -21,6 +21,7 @@ def main(
     normal_convention: str | None = None,
     timeout_seconds: int = 300,
     engine: str = "sse2",
+    overwrite: bool = False,
     **_kwargs,
 ):
     return typed_result(
@@ -37,6 +38,7 @@ def main(
         normal_convention,
         timeout_seconds,
         engine,
+        overwrite,
     )
 
 

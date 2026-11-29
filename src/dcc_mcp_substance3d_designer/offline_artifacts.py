@@ -23,9 +23,17 @@ from .render_process import run_artifact_command
 
 _HASH = re.compile(r"[0-9a-f]{64}")
 _IDENTIFIER = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,127}")
-_MAX_BYTES = 128 * 1024 * 1024
+_MAX_BYTES = 512 * 1024 * 1024
 _RESOLUTIONS = (256, 512, 1024, 2048, 4096, 8192)
 _ENGINES = ("sse2", "neon", "d3d11", "vk", "ogl3", "mtl")
+
+_DEFAULT_DESIGNER_DIRS = (
+    r"C:\Program Files\Adobe\Adobe Substance 3D Designer",
+    r"C:\Program Files\Allegorithmic\Substance Automation Toolkit",
+    r"C:\Program Files\Adobe\Adobe Substance 3D Automation Toolkit",
+    "/Applications/Adobe Substance 3D Designer.app/Contents/MacOS",
+    "/opt/Adobe/Adobe_Substance_3D_Designer",
+)
 
 
 def _error(message, code="INVALID_OFFLINE_REQUEST"):
@@ -57,24 +65,69 @@ def _identifier(value):
     return value
 
 
-def _destination(value):
+def _destination(value, overwrite: bool = False):
     destination = Path(value).expanduser().absolute()
-    if destination.exists() or destination.is_symlink():
-        _error("Use a fresh output directory", "OUTPUT_EXISTS")
+    if destination.is_symlink():
+        _error("Refusing symlink output directory", "OUTPUT_EXISTS")
+    if destination.exists() and not overwrite:
+        _error("Use a fresh output directory or pass overwrite=true", "OUTPUT_EXISTS")
     destination = destination.resolve()
     destination.parent.mkdir(parents=True, exist_ok=True)
     return destination
 
 
-def installed_tool(name):
-    """Resolve only a fixed official tool name from operator-owned configuration."""
+def resolve_designer_bin_dir() -> Path | None:
+    """Resolve installed Adobe Substance 3D Designer / SAT CLI directory."""
+    import sys
+
+    candidates: list[Path] = []
     configured = os.environ.get("DCC_MCP_SUBSTANCE3D_DESIGNER_BIN")
-    if not configured:
-        _error("Configure the installed Designer CLI bin directory", "OFFLINE_TOOLS_UNAVAILABLE")
-    path = Path(configured).expanduser().resolve() / (name + (".exe" if os.name == "nt" else ""))
-    if not path.is_file():
+    if configured:
+        candidates.append(Path(configured).expanduser())
+    # If running inside Designer's embedded Python, check parent installation directories.
+    try:
+        exe_path = Path(sys.executable).resolve()
+        for parent in (exe_path.parent, *exe_path.parents[:4]):
+            candidates.append(parent)
+    except Exception:
+        pass
+    for default_dir in _DEFAULT_DESIGNER_DIRS:
+        candidates.append(Path(default_dir))
+
+    exe_suffix = ".exe" if os.name == "nt" else ""
+    for directory in candidates:
+        try:
+            resolved = directory.resolve()
+        except Exception:
+            continue
+        if (resolved / ("sbsrender" + exe_suffix)).is_file() or (resolved / ("sbscooker" + exe_suffix)).is_file():
+            return resolved
+    return None
+
+
+def installed_tool(name):
+    """Resolve a fixed official Designer CLI tool via env, host install dir, or PATH."""
+    exe_name = name + (".exe" if os.name == "nt" else "")
+    configured = os.environ.get("DCC_MCP_SUBSTANCE3D_DESIGNER_BIN")
+    if configured:
+        path = Path(configured).expanduser().resolve() / exe_name
+        if path.is_file():
+            return path
         _error("Installed official CLI tool is unavailable: " + name, "OFFLINE_TOOLS_UNAVAILABLE")
-    return path
+
+    bin_dir = resolve_designer_bin_dir()
+    if bin_dir is not None:
+        candidate = bin_dir / exe_name
+        if candidate.is_file():
+            return candidate
+
+    found = shutil.which(name)
+    if found:
+        return Path(found).resolve()
+    _error(
+        "Configure DCC_MCP_SUBSTANCE3D_DESIGNER_BIN or install Substance 3D Designer CLI: " + name,
+        "OFFLINE_TOOLS_UNAVAILABLE",
+    )
 
 
 def _engine_path(executable, engine):
@@ -190,11 +243,18 @@ def verify_png(path, depth, resolution):
     return metadata
 
 
-def _publish(staging, destination, receipt):
+def _publish(staging, destination, receipt, overwrite: bool = False):
     receipt_path = staging / "manifest.json"
     receipt_path.write_text(json.dumps(receipt, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    if destination.exists() or destination.is_symlink():
-        _error("Output directory appeared before publication", "OUTPUT_EXISTS")
+    if destination.is_symlink():
+        _error("Refusing symlink output directory", "OUTPUT_EXISTS")
+    if destination.exists():
+        if not overwrite:
+            _error("Output directory appeared before publication", "OUTPUT_EXISTS")
+        if destination.is_dir():
+            shutil.rmtree(destination)
+        else:
+            destination.unlink()
     staging.rename(destination)
     return {
         "output_dir": str(destination),
@@ -210,6 +270,7 @@ def cook_package(
     output_dir: str,
     max_resolution: int = 2048,
     timeout_seconds: int = 300,
+    overwrite: bool = False,
 ) -> dict:
     """Cook an unchanged SBS source; publish only verified owned artifacts."""
     if type(max_resolution) is not int or max_resolution not in _RESOLUTIONS:
@@ -217,7 +278,7 @@ def cook_package(
     source = _pinned(source_path, expected_source_sha256, ".sbs")
     executable = installed_tool("sbscooker")
     tool_hash = _sha(executable)
-    destination = _destination(output_dir)
+    destination = _destination(output_dir, overwrite=overwrite)
     with tempfile.TemporaryDirectory(prefix=".designer-cook-", dir=destination.parent) as temporary:
         staging = Path(temporary) / "artifacts"
         staging.mkdir()
@@ -264,7 +325,7 @@ def cook_package(
             "route": "official CLI",
             "designer_session_verified": False,
         }
-        return _publish(staging, destination, receipt)
+        return _publish(staging, destination, receipt, overwrite=overwrite)
 
 
 def render_archive(
@@ -279,6 +340,7 @@ def render_archive(
     normal_convention: str | None = None,
     timeout_seconds: int = 300,
     engine: str = "sse2",
+    overwrite: bool = False,
 ) -> dict:
     """Render one pinned SBSAR twice; keep channel units caller-declared."""
     graph_identifier = _identifier(graph_identifier)
@@ -326,7 +388,7 @@ def render_archive(
     tool_hash = _sha(executable)
     engine_path = _engine_path(executable, engine)
     engine_hash = _sha(engine_path)
-    destination = _destination(output_dir)
+    destination = _destination(output_dir, overwrite=overwrite)
     with tempfile.TemporaryDirectory(prefix=".designer-render-", dir=destination.parent) as temporary:
         staging = Path(temporary) / "artifacts"
         staging.mkdir()
@@ -457,4 +519,4 @@ def render_archive(
             "raster_postprocessing": False,
             "designer_session_verified": False,
         }
-        return _publish(staging, destination, receipt)
+        return _publish(staging, destination, receipt, overwrite=overwrite)

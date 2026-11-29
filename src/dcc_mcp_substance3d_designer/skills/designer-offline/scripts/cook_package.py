@@ -13,6 +13,7 @@ def main(
     output_dir: str,
     max_resolution: int = 2048,
     timeout_seconds: int = 300,
+    overwrite: bool = False,
     **_kwargs,
 ):
     return typed_result(
@@ -23,6 +24,7 @@ def main(
         output_dir,
         max_resolution,
         timeout_seconds,
+        overwrite,
     )
 
 

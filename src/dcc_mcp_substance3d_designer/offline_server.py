@@ -12,7 +12,7 @@ from dcc_mcp_core import DccServerOptions
 from dcc_mcp_core.server_base import DccServerBase
 
 from .__version__ import __version__
-from .offline_artifacts import installed_tool
+from .offline_artifacts import installed_tool, resolve_designer_bin_dir
 
 
 class DesignerOfflineServer(DccServerBase):
@@ -37,11 +37,18 @@ class DesignerOfflineServer(DccServerBase):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--designer-bin", type=Path, required=True)
+    parser.add_argument(
+        "--designer-bin", type=Path, required=False, help="Designer CLI bin dir (auto-detected if omitted)"
+    )
     parser.add_argument("--ffmpeg", type=Path, help="Installed decoder for complete normalized Position EXR readback")
     parser.add_argument("--port", type=int)
     args = parser.parse_args()
-    os.environ["DCC_MCP_SUBSTANCE3D_DESIGNER_BIN"] = str(args.designer_bin.expanduser().resolve(strict=True))
+    if args.designer_bin is not None:
+        os.environ["DCC_MCP_SUBSTANCE3D_DESIGNER_BIN"] = str(args.designer_bin.expanduser().resolve(strict=True))
+    elif not os.environ.get("DCC_MCP_SUBSTANCE3D_DESIGNER_BIN"):
+        detected = resolve_designer_bin_dir()
+        if detected is not None:
+            os.environ["DCC_MCP_SUBSTANCE3D_DESIGNER_BIN"] = str(detected)
     if args.ffmpeg is not None:
         decoder = args.ffmpeg.expanduser().resolve(strict=True)
         if not decoder.is_file():
